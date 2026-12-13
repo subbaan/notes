@@ -18,14 +18,18 @@ Notes keeps things simple:
 ## Features
 
 - Hierarchical folders for organization
+- Global full-text search across all notes (`/`)
+- In-note search with live match navigation (`Ctrl+f`)
+- Undo / Redo history (`Ctrl+z`, `Ctrl+r`)
 - Inline tags (`#project`, `#urgent`, `#idea`)
-- Tag browser to find notes by tag
-- Favorites for quick access
-- Trash with restore
-- Built-in editor with Emacs-style keys
-- External editor support (use vim, nano, whatever)
+- Tag browser to find notes by tag (`g`)
+- Favorites for quick access (`f`)
+- Trash with restore (`Ctrl+t`)
+- Built-in editor with Emacs-style keys and mouse selection (OSC 52)
+- External editor support (`Ctrl+o` / `Alt+e`)
 - Fully customizable colors (256-color palette)
 - Cursor position remembered between sessions
+- Reopen the last edited note from the main menu (`l`)
 
 ![Editing a note](images/notecontent.png)
 
@@ -47,6 +51,15 @@ Or just `go install` if you prefer.
 3. Type your content (markdown supported)
 4. Press `Esc` to save and close
 5. Press `F` to create folders for organization
+6. Press `/` to search across all notes
+
+## Quick switcher
+
+Press `Ctrl+P` from the list or editor. Type part of a title or folder to filter as you type. Words can appear in any order. For example, `work plan` finds “Plan” in the “Work” folder. The current note is omitted so `Ctrl+P` then `Enter` takes you back to your previous note.
+
+Use the arrows, Page Up/Down or mouse wheel to browse. Press `Enter` or click a result to open it. `Ctrl+U` clears the filter. `Esc` cancels. Switching saves pending edits and restores the destination’s cursor. If saving fails, the draft stays open.
+
+A dot marks recent notes. Notes stores up to 20 recent file paths in `~/.config/notes/state.json`. The filter only checks titles and folder names. Use `/` from the list for a content search.
 
 ## Tags
 
@@ -72,9 +85,14 @@ Press `f` on any note to mark it as a favorite. Favorites are shown with a `*` m
 
 | Key | Action |
 |-----|--------|
-| `↑`/`↓` or `k`/`j` | Move selection |
+| `↑`/`↓`, `k`/`j` or mouse wheel | Move selection |
+| `Page Up` / `Page Down` | Move by a page in the notes list |
+| `Home` / `End` | Jump to the first or last entry |
 | `Enter` or `→` | Open note/folder |
+| `Ctrl+p` | Quick switcher |
+| `l` | Open last edited note |
 | `Esc` or `←` | Go back |
+| `/` | Global search across notes |
 | `n` | New note |
 | `F` | New folder |
 | `f` | Toggle favorite |
@@ -93,8 +111,13 @@ Press `f` on any note to mark it as a favorite. Favorites are shown with a `*` m
 | Key | Action |
 |-----|--------|
 | `Esc` | Save and close |
-| `Ctrl+s` | Save |
-| `Ctrl+e` | External editor |
+| `Ctrl+s` | Save (keep editing) |
+| `Ctrl+p` | Quick switcher |
+| `Ctrl+f` | Find / Search in note |
+| `Ctrl+z` | Undo |
+| `Ctrl+r` | Redo |
+| `Ctrl+o` / `Alt+e` | External editor |
+| `Ctrl+q` | Discard changes & exit |
 | `#` | Tag picker |
 | `Ctrl+h` | Editor help overlay |
 | `Ctrl+a` / `Home` | Start of line |
@@ -104,6 +127,12 @@ Press `f` on any note to mark it as a favorite. Favorites are shown with a `*` m
 | `Ctrl+w` | Delete word backward |
 | `Ctrl+y` | Yank (paste killed text) |
 | `Ctrl+←`/`→` | Jump by word |
+
+### Mouse selection and paste
+
+Drag to select text. Hold at the top or bottom of the editor to keep scrolling, or turn the wheel during a drag. Release to copy to PRIMARY. Middle-click to insert PRIMARY at the pointer. Use your terminal’s usual paste shortcut for the regular clipboard.
+
+For cross-application PRIMARY support, Notes uses `xclip` or `xsel` on X11 and `wl-copy` / `wl-paste` on Wayland. Without a helper, Notes tries OSC 52 for copying and middle-click pastes the last selection made inside Notes.
 
 ## Configuration
 

@@ -9,3 +9,7 @@ notes
 # Go
 *.test
 *.out
+
+# Local agent instructions and sample data
+AGENTS.md
+demo_notes/

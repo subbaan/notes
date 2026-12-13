@@ -48,6 +48,7 @@ Current version format: Single line with version number (e.g., "0.5.2")
    - `tagBrowserView`: Browse notes by tags
    - `configView`: Configure application settings
    - `helpView`: Display help information
+   - `searchView`: Global full-text search across all notes (bound to `/`)
 
 4. **Note Structure**:
    - Tree-based hierarchy with parent/child relationships
@@ -123,12 +124,18 @@ Current version format: Single line with version number (e.g., "0.5.2")
 ### Custom Editor Features
 - **Traditional cursor behavior**: Cursor cannot move beyond line end (stable and predictable)
 - **Keyboard shortcuts**:
+  - `Ctrl+Z`: Undo last change
+  - `Ctrl+R`: Redo last undone change
+  - `Ctrl+F`: Search / Find within current note
+  - `Ctrl+O` / `Alt+E`: Open in external editor
+  - `Ctrl+Q`: Discard unsaved changes and exit
   - `Ctrl+U`: Delete from cursor to line start
   - `Ctrl+K`: Delete from cursor to line end
   - `Ctrl+W` / `Alt+Backspace`: Delete word backward
   - `Ctrl+Y`: Yank (paste) killed text
   - `Ctrl+Left/Right`: Jump by word
   - `Ctrl+Home/End`: Jump to document start/end
+  - `Ctrl+A` / `Ctrl+E`: Jump to line start/end
   - `Ctrl+H`: Toggle help overlay showing all keybindings
 - **Line-based buffer**: Uses `[][]rune` for efficient text manipulation
 - **Viewport scrolling**: Automatically keeps cursor visible when editing long documents

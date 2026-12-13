@@ -1,16 +1,93 @@
 package main
 
 import (
-	"encoding/base64"
 	"fmt"
-	"os"
+	"iter"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/mattn/go-runewidth"
 )
 
-// Editor is a simple text editor with cursor position tracking
+type editorSnapshot struct {
+	lines      [][]rune
+	cursorRow  int
+	cursorCol  int
+	desiredCol int
+}
+
+func copyLines(src [][]rune) [][]rune {
+	dst := make([][]rune, len(src))
+	for i, l := range src {
+		dst[i] = make([]rune, len(l))
+		copy(dst[i], l)
+	}
+	return dst
+}
+
+func runeWidth(r rune) int {
+	if r == '\t' {
+		return 4
+	} // Lip Gloss default tab width
+	if r >= ' ' && r < 127 {
+		return 1
+	}
+	return max(0, runewidth.RuneWidth(r))
+}
+
+// Use the same rune boundaries for rendering, vertical movement and mouse hits.
+func wrappedRows(line []rune, width int) iter.Seq2[int, int] {
+	return func(yield func(int, int) bool) {
+		start, cells := 0, 0
+		for i, r := range line {
+			w := runeWidth(r)
+			if cells > 0 && cells+w > width {
+				if !yield(start, i) {
+					return
+				}
+				start, cells = i, 0
+			}
+			cells += w
+		}
+		yield(start, len(line))
+	}
+}
+
+func visualPosition(line []rune, col, width int) (row, x int) {
+	for start, end := range wrappedRows(line, width) {
+		if col < end || end == len(line) {
+			for _, r := range line[start:col] {
+				x += runeWidth(r)
+			}
+			return row, x
+		}
+		row++
+	}
+	return row, 0
+}
+
+func columnAt(line []rune, row, x, width int) int {
+	for start, end := range wrappedRows(line, width) {
+		if row > 0 {
+			row--
+			continue
+		}
+		for i := start; i < end; i++ {
+			x -= runeWidth(line[i])
+			if x < 0 {
+				return i
+			}
+		}
+		if end < len(line) {
+			return end - 1
+		}
+		return end
+	}
+	return len(line)
+}
+
+// Editor is a text editor with cursor position tracking, undo/redo, search, and mouse support.
 type Editor struct {
 	lines       [][]rune // Text buffer as lines of runes
 	cursorRow   int      // Current cursor row (0-indexed)
@@ -24,14 +101,26 @@ type Editor struct {
 	killBuffer  string   // Killed text for yank (Ctrl+Y)
 	showHelp    bool     // Whether to show help overlay
 	dirty       bool     // Whether there are unsaved changes
+	// Undo / Redo stacks
+	undoStack []editorSnapshot
+	redoStack []editorSnapshot
+	// In-note search state
+	searching      bool
+	searchQuery    string
+	searchMatches  [][3]int // [row, col, runeLen]
+	searchMatchIdx int
 	// Mouse selection state
+	primary         string // local fallback for terminals without a PRIMARY helper
+	dragID          dragTick
+	dragPending     bool
+	dragX, dragY    int
 	selecting       bool // Left mouse button is held (actively dragging)
 	hasSelection    bool // A selection exists (persists after mouse release)
 	selectionAnchor int  // Character offset where selection started
 	yOffset         int  // Editor's Y position in terminal (for mouse coord translation)
 }
 
-// New creates a new editor
+// NewEditor creates a new editor
 func NewEditor() Editor {
 	return Editor{
 		lines:           [][]rune{{}}, // Start with one empty line
@@ -61,16 +150,6 @@ func (e *Editor) SetYOffset(y int) {
 	e.yOffset = y
 }
 
-// copyToPrimarySelection sets the primary selection using OSC 52 escape sequence
-func copyToPrimarySelection(text string) {
-	encoded := base64.StdEncoding.EncodeToString([]byte(text))
-	// Write OSC 52 directly to the terminal
-	if tty, err := os.OpenFile("/dev/tty", os.O_WRONLY, 0); err == nil {
-		fmt.Fprintf(tty, "\x1b]52;p;%s\x1b\\", encoded)
-		tty.Close()
-	}
-}
-
 // SetPlaceholder sets the placeholder text
 func (e *Editor) SetPlaceholder(p string) {
 	e.placeholder = p
@@ -84,6 +163,7 @@ func (e *Editor) Focus() {
 // Blur removes focus from the editor
 func (e *Editor) Blur() {
 	e.focused = false
+	e.clearSelection()
 }
 
 // Value returns the current text content
@@ -98,8 +178,9 @@ func (e *Editor) Value() string {
 	return sb.String()
 }
 
-// SetValue sets the text content
+// SetValue sets the text content and resets cursor and undo history
 func (e *Editor) SetValue(text string) {
+	e.clearSelection()
 	e.lines = [][]rune{}
 	if text == "" {
 		e.lines = [][]rune{{}}
@@ -108,6 +189,11 @@ func (e *Editor) SetValue(text string) {
 		e.desiredCol = 0
 		e.viewportRow = 0
 		e.dirty = false
+		e.undoStack = nil
+		e.redoStack = nil
+		e.searching = false
+		e.searchQuery = ""
+		e.searchMatches = nil
 		return
 	}
 
@@ -122,6 +208,11 @@ func (e *Editor) SetValue(text string) {
 	e.desiredCol = 0
 	e.viewportRow = 0
 	e.dirty = false
+	e.undoStack = nil
+	e.redoStack = nil
+	e.searching = false
+	e.searchQuery = ""
+	e.searchMatches = nil
 }
 
 // Dirty reports whether the editor has unsaved changes.
@@ -137,6 +228,34 @@ func (e *Editor) ClearDirty() {
 // MarkDirty marks the editor as having unsaved changes.
 func (e *Editor) MarkDirty() {
 	e.dirty = true
+}
+
+// Searching reports whether in-note search is active
+func (e *Editor) Searching() bool {
+	return e.searching
+}
+
+// SearchQuery returns the active search query
+func (e *Editor) SearchQuery() string {
+	return e.searchQuery
+}
+
+// SearchMatchesCount returns the count of search matches
+func (e *Editor) SearchMatchesCount() int {
+	return len(e.searchMatches)
+}
+
+// SearchMatchIndex returns the 1-based index of current match
+func (e *Editor) SearchMatchIndex() int {
+	if len(e.searchMatches) == 0 {
+		return 0
+	}
+	return e.searchMatchIdx + 1
+}
+
+// CursorPosition returns the 1-based (line, col)
+func (e *Editor) CursorPosition() (int, int) {
+	return e.cursorRow + 1, e.cursorCol + 1
 }
 
 // SetCursor sets the cursor position by character index
@@ -178,29 +297,120 @@ func (e *Editor) GetCursor() int {
 	return pos
 }
 
+func (e *Editor) saveSnapshot() {
+	if len(e.undoStack) >= 100 {
+		e.undoStack = e.undoStack[1:]
+	}
+	e.undoStack = append(e.undoStack, editorSnapshot{
+		lines:      copyLines(e.lines),
+		cursorRow:  e.cursorRow,
+		cursorCol:  e.cursorCol,
+		desiredCol: e.desiredCol,
+	})
+	e.redoStack = nil
+}
+
+// Undo restores the previous editor state
+func (e *Editor) Undo() {
+	if len(e.undoStack) == 0 {
+		return
+	}
+	e.redoStack = append(e.redoStack, editorSnapshot{
+		lines:      copyLines(e.lines),
+		cursorRow:  e.cursorRow,
+		cursorCol:  e.cursorCol,
+		desiredCol: e.desiredCol,
+	})
+	snap := e.undoStack[len(e.undoStack)-1]
+	e.undoStack = e.undoStack[:len(e.undoStack)-1]
+	e.lines = snap.lines
+	e.cursorRow = snap.cursorRow
+	e.cursorCol = snap.cursorCol
+	e.desiredCol = snap.desiredCol
+	e.clampCursor()
+	e.ensureCursorVisible()
+	e.dirty = true
+}
+
+// Redo reapplies the next undone editor state
+func (e *Editor) Redo() {
+	if len(e.redoStack) == 0 {
+		return
+	}
+	e.undoStack = append(e.undoStack, editorSnapshot{
+		lines:      copyLines(e.lines),
+		cursorRow:  e.cursorRow,
+		cursorCol:  e.cursorCol,
+		desiredCol: e.desiredCol,
+	})
+	snap := e.redoStack[len(e.redoStack)-1]
+	e.redoStack = e.redoStack[:len(e.redoStack)-1]
+	e.lines = snap.lines
+	e.cursorRow = snap.cursorRow
+	e.cursorCol = snap.cursorCol
+	e.desiredCol = snap.desiredCol
+	e.clampCursor()
+	e.ensureCursorVisible()
+	e.dirty = true
+}
+
+// recalculateSearchMatches finds all occurrences of searchQuery
+func (e *Editor) recalculateSearchMatches() {
+	e.searchMatches = nil
+	if e.searchQuery == "" {
+		return
+	}
+	queryLower := strings.ToLower(e.searchQuery)
+	queryRunes := []rune(queryLower)
+	queryLen := len(queryRunes)
+
+	for r, line := range e.lines {
+		lineStr := strings.ToLower(string(line))
+		lineRunes := []rune(lineStr)
+		for c := 0; c <= len(lineRunes)-queryLen; c++ {
+			if string(lineRunes[c:c+queryLen]) == queryLower {
+				e.searchMatches = append(e.searchMatches, [3]int{r, c, queryLen})
+			}
+		}
+	}
+
+	if len(e.searchMatches) > 0 {
+		e.searchMatchIdx = 0
+		// Pick match closest to or after current cursor
+		for i, m := range e.searchMatches {
+			if m[0] > e.cursorRow || (m[0] == e.cursorRow && m[1] >= e.cursorCol) {
+				e.searchMatchIdx = i
+				break
+			}
+		}
+		e.cursorRow = e.searchMatches[e.searchMatchIdx][0]
+		e.cursorCol = e.searchMatches[e.searchMatchIdx][1]
+		e.updateDesiredCol()
+		e.ensureCursorVisible()
+	}
+}
+
 // countVisualLines calculates how many visual lines a logical line occupies
-// based on the editor width. Empty lines are counted as 1 visual line.
 func (e *Editor) countVisualLines(line []rune, width int) int {
-	if width <= 0 {
+	if len(line) <= width/4 {
 		return 1
 	}
-	lineLen := len(line)
-	if lineLen == 0 {
-		return 1
+	n := 0
+	for range wrappedRows(line, width) {
+		n++
 	}
-	// Ceiling division: (lineLen + width - 1) / width
-	return (lineLen + width - 1) / width
+	return n
 }
 
 // logicalToVisualRow converts a logical row and column to a global visual row.
-// This accounts for line wrapping: each logical line may span multiple visual lines.
 func (e *Editor) logicalToVisualRow(logicalRow, col int) int {
 	visual := 0
 	for i := 0; i < logicalRow && i < len(e.lines); i++ {
 		visual += e.countVisualLines(e.lines[i], e.width)
 	}
-	if e.width > 0 && col > 0 {
-		visual += col / e.width
+	if col > 0 {
+		row, _ := visualPosition(e.lines[logicalRow], col, e.width)
+		visual += row
 	}
 	return visual
 }
@@ -219,11 +429,8 @@ func (e *Editor) visualRowToLogical(visualRow int) (logicalRow int, visualOffset
 		}
 		visual += vl
 	}
-	// Past the end - return last line
-	if len(e.lines) > 0 {
-		return len(e.lines) - 1, 0
-	}
-	return 0, 0
+	// A row beyond the document maps to its end for clicks and page moves.
+	return len(e.lines), 0
 }
 
 // totalVisualLines returns the total number of visual lines in the document.
@@ -236,14 +443,12 @@ func (e *Editor) totalVisualLines() int {
 }
 
 // ensureCursorVisible adjusts viewport to keep cursor visible.
-// viewportRow is tracked in visual lines to correctly handle wrapped lines.
 func (e *Editor) ensureCursorVisible() {
 	cursorVisual := e.logicalToVisualRow(e.cursorRow, e.cursorCol)
-	// Scroll down if cursor is below viewport
-	if cursorVisual >= e.viewportRow+e.height {
-		e.viewportRow = cursorVisual - e.height + 1
+	effHeight := e.textHeight()
+	if cursorVisual >= e.viewportRow+effHeight {
+		e.viewportRow = cursorVisual - effHeight + 1
 	}
-	// Scroll up if cursor is above viewport
 	if cursorVisual < e.viewportRow {
 		e.viewportRow = cursorVisual
 	}
@@ -251,7 +456,6 @@ func (e *Editor) ensureCursorVisible() {
 
 // clampCursor ensures cursor is within valid bounds
 func (e *Editor) clampCursor() {
-	// Ensure row is valid
 	if e.cursorRow >= len(e.lines) {
 		e.cursorRow = len(e.lines) - 1
 	}
@@ -259,7 +463,6 @@ func (e *Editor) clampCursor() {
 		e.cursorRow = 0
 	}
 
-	// Clamp column to line length
 	if e.cursorRow < len(e.lines) {
 		lineLen := len(e.lines[e.cursorRow])
 		if e.cursorCol > lineLen {
@@ -272,73 +475,49 @@ func (e *Editor) clampCursor() {
 }
 
 // updateDesiredCol updates the desired column based on current cursor position
-// This tracks the visual column (within the line wrap width) for consistent up/down movement
 func (e *Editor) updateDesiredCol() {
-	if e.width > 0 {
-		e.desiredCol = e.cursorCol % e.width
-	} else {
-		e.desiredCol = e.cursorCol
-	}
+	_, e.desiredCol = visualPosition(e.lines[e.cursorRow], e.cursorCol, e.width)
 }
 
 // clearSelection clears any active selection
 func (e *Editor) clearSelection() {
 	e.hasSelection = false
-	e.selecting = false
+	e.stopDrag()
 	e.selectionAnchor = -1
 }
 
-// deleteSelection deletes the currently selected text and places cursor at start of selection
-func (e *Editor) deleteSelection() {
-	if !e.hasSelection || e.selectionAnchor < 0 {
-		return
+// replaceSelection also handles insertion at a collapsed selection. Save one
+// snapshot for the whole edit, including multiline terminal pastes.
+func (e *Editor) replaceSelection(text string) {
+	text = strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
+	start := e.GetCursor()
+	end := start
+	if e.hasSelection {
+		start = min(e.selectionAnchor, end)
+		end = max(e.selectionAnchor, end)
 	}
-	cursorOff := e.GetCursor()
-	startOff := e.selectionAnchor
-	endOff := cursorOff
-	if startOff > endOff {
-		startOff, endOff = endOff, startOff
+	e.saveSnapshot()
+	original := []rune(e.Value())
+	parts := strings.Split(string(original[:start])+text+string(original[end:]), "\n")
+	e.lines = make([][]rune, len(parts))
+	for i, part := range parts {
+		e.lines[i] = []rune(part)
 	}
-
-	text := []rune(e.Value())
-	if startOff > len(text) {
-		startOff = len(text)
-	}
-	if endOff > len(text) {
-		endOff = len(text)
-	}
-
-	newText := string(text[:startOff]) + string(text[endOff:])
-	e.SetValue(newText)
-	e.SetCursor(startOff)
 	e.clearSelection()
+	e.SetCursor(start + len([]rune(text)))
 	e.dirty = true
 }
 
 // mouseToPosition converts terminal mouse coordinates to editor (row, col)
 func (e *Editor) mouseToPosition(mouseX, mouseY int) (int, int) {
-	editorY := mouseY - e.yOffset
-	if editorY < 0 {
-		editorY = 0
+	editorY := max(0, min(mouseY-e.yOffset, e.textHeight()-1))
+	visual := e.viewportRow + editorY
+	row, offset := e.visualRowToLogical(visual)
+	if row == len(e.lines) {
+		last := row - 1
+		return last, len(e.lines[last])
 	}
-	if editorY >= e.height {
-		editorY = e.height - 1
-	}
-
-	globalVisual := e.viewportRow + editorY
-	logicalRow, visualOffset := e.visualRowToLogical(globalVisual)
-
-	col := visualOffset*e.width + mouseX
-	if logicalRow < len(e.lines) {
-		if col > len(e.lines[logicalRow]) {
-			col = len(e.lines[logicalRow])
-		}
-	}
-	if col < 0 {
-		col = 0
-	}
-
-	return logicalRow, col
+	return row, columnAt(e.lines[row], offset, max(0, mouseX), e.width)
 }
 
 // getSelectedText returns the text within the current selection
@@ -364,7 +543,6 @@ func (e *Editor) getSelectedText() string {
 }
 
 // selectionRange returns the ordered selection range as (startRow, startCol, endRow, endCol).
-// Returns (-1, -1, -1, -1) if no selection.
 func (e *Editor) selectionRange() (int, int, int, int) {
 	if !e.hasSelection || e.selectionAnchor < 0 {
 		return -1, -1, -1, -1
@@ -377,7 +555,6 @@ func (e *Editor) selectionRange() (int, int, int, int) {
 		startOff, endOff = endOff, startOff
 	}
 
-	// Convert startOff to row, col
 	sRow, sCol := 0, 0
 	off := 0
 	for i, line := range e.lines {
@@ -389,7 +566,6 @@ func (e *Editor) selectionRange() (int, int, int, int) {
 		off += len(line) + 1
 	}
 
-	// Convert endOff to row, col
 	eRow, eCol := 0, 0
 	off = 0
 	for i, line := range e.lines {
@@ -406,13 +582,13 @@ func (e *Editor) selectionRange() (int, int, int, int) {
 
 // insertRune inserts a rune at the cursor position
 func (e *Editor) insertRune(r rune) {
+	e.saveSnapshot()
 	if e.cursorRow >= len(e.lines) {
 		e.lines = append(e.lines, []rune{})
 		e.cursorRow = len(e.lines) - 1
 	}
 
 	line := e.lines[e.cursorRow]
-	// Insert rune at cursor position
 	line = append(line[:e.cursorCol], append([]rune{r}, line[e.cursorCol:]...)...)
 	e.lines[e.cursorRow] = line
 	e.cursorCol++
@@ -423,23 +599,21 @@ func (e *Editor) insertRune(r rune) {
 
 // insertNewline inserts a newline at cursor position
 func (e *Editor) insertNewline() {
+	e.saveSnapshot()
 	if e.cursorRow >= len(e.lines) {
 		e.lines = append(e.lines, []rune{})
 		e.cursorRow = len(e.lines) - 1
 	}
 
 	currentLine := e.lines[e.cursorRow]
-	// Split line at cursor
 	beforeCursor := make([]rune, len(currentLine[:e.cursorCol]))
 	copy(beforeCursor, currentLine[:e.cursorCol])
 	afterCursor := make([]rune, len(currentLine[e.cursorCol:]))
 	copy(afterCursor, currentLine[e.cursorCol:])
 
-	// Update current line and insert new line
 	e.lines[e.cursorRow] = beforeCursor
 	e.lines = append(e.lines[:e.cursorRow+1], append([][]rune{afterCursor}, e.lines[e.cursorRow+1:]...)...)
 
-	// Move cursor to start of next line
 	e.cursorRow++
 	e.cursorCol = 0
 	e.desiredCol = 0
@@ -455,14 +629,14 @@ func (e *Editor) deleteCharBackward() {
 
 	changed := false
 	if e.cursorCol > 0 {
-		// Delete character on current line
+		e.saveSnapshot()
 		line := e.lines[e.cursorRow]
 		line = append(line[:e.cursorCol-1], line[e.cursorCol:]...)
 		e.lines[e.cursorRow] = line
 		e.cursorCol--
 		changed = true
 	} else if e.cursorRow > 0 {
-		// At start of line, merge with previous line
+		e.saveSnapshot()
 		prevLine := e.lines[e.cursorRow-1]
 		currentLine := e.lines[e.cursorRow]
 		e.cursorCol = len(prevLine)
@@ -488,12 +662,12 @@ func (e *Editor) deleteCharForward() {
 	changed := false
 
 	if e.cursorCol < len(line) {
-		// Delete character at cursor
+		e.saveSnapshot()
 		line = append(line[:e.cursorCol], line[e.cursorCol+1:]...)
 		e.lines[e.cursorRow] = line
 		changed = true
 	} else if e.cursorRow < len(e.lines)-1 {
-		// At end of line, merge with next line
+		e.saveSnapshot()
 		nextLine := e.lines[e.cursorRow+1]
 		e.lines[e.cursorRow] = append(line, nextLine...)
 		e.lines = append(e.lines[:e.cursorRow+1], e.lines[e.cursorRow+2:]...)
@@ -505,137 +679,24 @@ func (e *Editor) deleteCharForward() {
 	}
 }
 
-// moveVisualLineUp moves the cursor up one visual line, accounting for text wrapping.
-// It uses desiredCol to maintain consistent column position across wrapped lines.
-func (e *Editor) moveVisualLineUp(cursorRow, cursorCol, width int, lines [][]rune) (int, int) {
-	if width <= 0 {
-		width = 80 // fallback
+func (e *Editor) moveVertical(delta int) {
+	target := e.logicalToVisualRow(e.cursorRow, e.cursorCol) + delta
+	row, offset := e.visualRowToLogical(target)
+	switch {
+	case target < 0:
+		e.cursorRow, e.cursorCol = 0, 0
+	case row == len(e.lines):
+		e.cursorRow = len(e.lines) - 1
+		e.cursorCol = len(e.lines[e.cursorRow])
+	default:
+		e.cursorRow = row
+		e.cursorCol = columnAt(e.lines[row], offset, e.desiredCol, e.width)
 	}
-
-	// Calculate current visual line within the logical line
-	currentVisualLine := cursorCol / width
-
-	// If not on the first visual line of current logical line, move up within same line
-	if currentVisualLine > 0 {
-		newCol := (currentVisualLine-1)*width + e.desiredCol
-		// Clamp to line length
-		if cursorRow < len(lines) && newCol > len(lines[cursorRow]) {
-			newCol = len(lines[cursorRow])
-		}
-		return cursorRow, newCol
-	}
-
-	// Already on first visual line of logical line
-	// Check if we can move to previous logical line
-	if cursorRow == 0 {
-		// At document start
-		return 0, 0
-	}
-
-	// Move to previous logical line
-	prevLogicalRow := cursorRow - 1
-	prevLine := lines[prevLogicalRow]
-	prevLineLen := len(prevLine)
-	prevVisualLines := e.countVisualLines(prevLine, width)
-	lastVisualLine := prevVisualLines - 1
-
-	// Position at desiredCol on the last visual line of previous logical line
-	newCol := lastVisualLine*width + e.desiredCol
-	// Clamp to valid position (line might be shorter than full width)
-	if newCol > prevLineLen {
-		newCol = prevLineLen
-	}
-
-	return prevLogicalRow, newCol
-}
-
-// moveVisualLineDown moves the cursor down one visual line, accounting for text wrapping.
-// It uses desiredCol to maintain consistent column position across wrapped lines.
-func (e *Editor) moveVisualLineDown(cursorRow, cursorCol, width int, lines [][]rune) (int, int) {
-	if width <= 0 {
-		width = 80 // fallback
-	}
-
-	if cursorRow >= len(lines) {
-		return cursorRow, cursorCol
-	}
-
-	currentLine := lines[cursorRow]
-	lineLen := len(currentLine)
-
-	// Calculate current visual line within the logical line
-	currentVisualLine := cursorCol / width
-	currentVisualLines := e.countVisualLines(currentLine, width)
-
-	// If not on the last visual line of current logical line, move down within same line
-	if currentVisualLine < currentVisualLines-1 {
-		newCol := (currentVisualLine+1)*width + e.desiredCol
-		// Clamp to line end
-		if newCol > lineLen {
-			newCol = lineLen
-		}
-		return cursorRow, newCol
-	}
-
-	// Already on last visual line of logical line
-	// Check if we can move to next logical line
-	if cursorRow == len(lines)-1 {
-		// At document end
-		return cursorRow, lineLen
-	}
-
-	// Move to next logical line
-	nextLogicalRow := cursorRow + 1
-	nextLine := lines[nextLogicalRow]
-	nextLineLen := len(nextLine)
-
-	// Position at desiredCol on the first visual line of next logical line
-	newCol := e.desiredCol
-	// Clamp to line length
-	if newCol > nextLineLen {
-		newCol = nextLineLen
-	}
-
-	return nextLogicalRow, newCol
-}
-
-// moveUp moves cursor up one visual line (accounting for text wrapping)
-func (e *Editor) moveUp() {
-	newRow, newCol := e.moveVisualLineUp(e.cursorRow, e.cursorCol, e.width, e.lines)
-	e.cursorRow = newRow
-	e.cursorCol = newCol
-
-	// If cursor was clamped to a shorter position, update desiredCol to match
-	if e.width > 0 {
-		visualCol := e.cursorCol % e.width
-		if visualCol != e.desiredCol && e.cursorRow < len(e.lines) {
-			if e.cursorCol == len(e.lines[e.cursorRow]) {
-				e.updateDesiredCol()
-			}
-		}
-	}
-
 	e.ensureCursorVisible()
 }
 
-// moveDown moves cursor down one visual line (accounting for text wrapping)
-func (e *Editor) moveDown() {
-	newRow, newCol := e.moveVisualLineDown(e.cursorRow, e.cursorCol, e.width, e.lines)
-	e.cursorRow = newRow
-	e.cursorCol = newCol
-
-	// If cursor was clamped to a shorter position, update desiredCol to match
-	if e.width > 0 {
-		visualCol := e.cursorCol % e.width
-		if visualCol != e.desiredCol && e.cursorRow < len(e.lines) {
-			if e.cursorCol == len(e.lines[e.cursorRow]) {
-				e.updateDesiredCol()
-			}
-		}
-	}
-
-	e.ensureCursorVisible()
-}
+func (e *Editor) moveUp()   { e.moveVertical(-1) }
+func (e *Editor) moveDown() { e.moveVertical(1) }
 
 // moveLeft moves cursor left one character
 func (e *Editor) moveLeft() {
@@ -688,21 +749,18 @@ func isWordChar(r rune) bool {
 }
 
 // deleteToLineStart deletes from cursor to start of line (Ctrl+U)
-// deleteToLineStart deletes from cursor to start of line (Ctrl+U)
-// If cursor is already at start of line, eats the newline (joins with previous line)
 func (e *Editor) deleteToLineStart() {
 	if e.cursorRow >= len(e.lines) {
 		return
 	}
+	e.saveSnapshot()
 	if e.cursorCol > 0 {
-		// Text before cursor: delete it
 		deleted := string(e.lines[e.cursorRow][:e.cursorCol])
 		e.killBuffer = deleted
 		e.lines[e.cursorRow] = e.lines[e.cursorRow][e.cursorCol:]
 		e.cursorCol = 0
 		e.dirty = true
 	} else if e.cursorRow > 0 {
-		// At start of line: join with previous line (eat the newline)
 		e.killBuffer = "\n"
 		prevLine := e.lines[e.cursorRow-1]
 		currentLine := e.lines[e.cursorRow]
@@ -717,20 +775,18 @@ func (e *Editor) deleteToLineStart() {
 }
 
 // deleteToLineEnd deletes from cursor to end of line (Ctrl+K)
-// If cursor is already at end of line, eats the newline (joins with next line)
 func (e *Editor) deleteToLineEnd() {
 	if e.cursorRow >= len(e.lines) {
 		return
 	}
 	line := e.lines[e.cursorRow]
+	e.saveSnapshot()
 	if e.cursorCol < len(line) {
-		// Text after cursor: delete it
 		deleted := string(line[e.cursorCol:])
 		e.killBuffer = deleted
 		e.lines[e.cursorRow] = line[:e.cursorCol]
 		e.dirty = true
 	} else if e.cursorRow < len(e.lines)-1 {
-		// At end of line: join with next line (eat the newline)
 		e.killBuffer = "\n"
 		nextLine := e.lines[e.cursorRow+1]
 		e.lines[e.cursorRow] = append(line, nextLine...)
@@ -760,6 +816,7 @@ func (e *Editor) deleteWordBackward() {
 		e.cursorCol--
 	}
 
+	e.saveSnapshot()
 	deleted := string(line[e.cursorCol:startCol])
 	e.killBuffer = deleted
 	e.lines[e.cursorRow] = append(line[:e.cursorCol], line[startCol:]...)
@@ -822,57 +879,19 @@ func (e *Editor) jumpWordBackward() {
 
 // yankText inserts the killed text at cursor (Ctrl+Y)
 func (e *Editor) yankText() {
-	if e.killBuffer == "" {
-		return
-	}
-
-	for _, r := range e.killBuffer {
-		if r == '\n' {
-			e.insertNewline()
-		} else {
-			e.insertRune(r)
-		}
+	if e.killBuffer != "" {
+		e.replaceSelection(e.killBuffer)
 	}
 }
 
-// pageUp scrolls up one page
 func (e *Editor) pageUp() {
-	e.viewportRow -= e.height
-	if e.viewportRow < 0 {
-		e.viewportRow = 0
-	}
-	for i := 0; i < e.height; i++ {
-		newRow, newCol := e.moveVisualLineUp(e.cursorRow, e.cursorCol, e.width, e.lines)
-		if newRow == e.cursorRow && newCol == e.cursorCol {
-			break
-		}
-		e.cursorRow = newRow
-		e.cursorCol = newCol
-	}
-	e.clampCursor()
-	e.ensureCursorVisible()
+	e.scrollUp(e.textHeight())
+	e.moveVertical(-e.textHeight())
 }
 
-// pageDown scrolls down one page
 func (e *Editor) pageDown() {
-	e.viewportRow += e.height
-	maxVisual := e.totalVisualLines() - e.height
-	if maxVisual < 0 {
-		maxVisual = 0
-	}
-	if e.viewportRow > maxVisual {
-		e.viewportRow = maxVisual
-	}
-	for i := 0; i < e.height; i++ {
-		newRow, newCol := e.moveVisualLineDown(e.cursorRow, e.cursorCol, e.width, e.lines)
-		if newRow == e.cursorRow && newCol == e.cursorCol {
-			break
-		}
-		e.cursorRow = newRow
-		e.cursorCol = newCol
-	}
-	e.clampCursor()
-	e.ensureCursorVisible()
+	e.scrollDown(e.textHeight())
+	e.moveVertical(e.textHeight())
 }
 
 // moveToTop moves cursor to the very beginning of the document
@@ -904,7 +923,7 @@ func (e *Editor) scrollUp(n int) {
 // scrollDown scrolls the viewport down by n visual lines
 func (e *Editor) scrollDown(n int) {
 	e.viewportRow += n
-	maxVisual := e.totalVisualLines() - e.height
+	maxVisual := e.totalVisualLines() - e.textHeight()
 	if maxVisual < 0 {
 		maxVisual = 0
 	}
@@ -920,102 +939,78 @@ func (e *Editor) Update(msg tea.Msg) tea.Cmd {
 	}
 
 	switch msg := msg.(type) {
+	case dragTick:
+		return e.autoScroll(msg)
 	case tea.MouseMsg:
-		mouseEvent := tea.MouseEvent(msg)
-
-		switch {
-		case mouseEvent.Button == tea.MouseButtonLeft && mouseEvent.Action == tea.MouseActionPress:
-			// Start selection: place cursor and set anchor
-			row, col := e.mouseToPosition(mouseEvent.X, mouseEvent.Y)
-			e.cursorRow = row
-			e.cursorCol = col
-			e.clampCursor()
-			e.updateDesiredCol()
-			e.selectionAnchor = e.GetCursor()
-			e.selecting = true
-			e.hasSelection = false
-
-		case mouseEvent.Action == tea.MouseActionMotion && e.selecting:
-			// Extend selection during drag
-			row, col := e.mouseToPosition(mouseEvent.X, mouseEvent.Y)
-			e.cursorRow = row
-			e.cursorCol = col
-			e.clampCursor()
-			e.updateDesiredCol()
-			if e.GetCursor() != e.selectionAnchor {
-				e.hasSelection = true
-			}
-
-		case mouseEvent.Button == tea.MouseButtonLeft && mouseEvent.Action == tea.MouseActionRelease:
-			// End drag: copy selection to kill buffer and primary selection
-			if e.selecting && e.hasSelection {
-				e.killBuffer = e.getSelectedText()
-				copyToPrimarySelection(e.killBuffer)
-			}
-			e.selecting = false
-
-		case mouseEvent.Button == tea.MouseButtonWheelUp:
-			e.scrollUp(3)
-			if e.selecting {
-				// Extend selection while scrolling
-				row, col := e.mouseToPosition(mouseEvent.X, mouseEvent.Y)
-				e.cursorRow = row
-				e.cursorCol = col
-				e.clampCursor()
-				if e.GetCursor() != e.selectionAnchor {
-					e.hasSelection = true
-				}
-			}
-
-		case mouseEvent.Button == tea.MouseButtonWheelDown:
-			e.scrollDown(3)
-			if e.selecting {
-				// Extend selection while scrolling
-				row, col := e.mouseToPosition(mouseEvent.X, mouseEvent.Y)
-				e.cursorRow = row
-				e.cursorCol = col
-				e.clampCursor()
-				if e.GetCursor() != e.selectionAnchor {
-					e.hasSelection = true
-				}
-			}
-
-		case mouseEvent.Button == tea.MouseButtonMiddle && mouseEvent.Action == tea.MouseActionPress:
-			// Middle click: place cursor and paste kill buffer
-			row, col := e.mouseToPosition(mouseEvent.X, mouseEvent.Y)
-			e.cursorRow = row
-			e.cursorCol = col
-			e.clampCursor()
-			e.updateDesiredCol()
-			e.clearSelection()
-			e.yankText()
-		}
-		return nil
-
+		return e.mouse(msg)
 	case tea.KeyMsg:
-		// Handle selection: delete/backspace replace selection, other keys clear it
-		if e.hasSelection {
+		e.stopDrag()
+		// If in-note search is active, handle search keystrokes
+		if e.searching {
 			switch msg.String() {
-			case "backspace", "delete":
-				e.deleteSelection()
+			case "esc":
+				e.searching = false
+				e.searchQuery = ""
+				e.searchMatches = nil
 				return nil
-			case "enter":
-				e.deleteSelection()
-				e.insertNewline()
-				return nil
-			case "ctrl+h", "up", "down", "left", "right", "home", "end",
-				"ctrl+left", "ctrl+right", "ctrl+home", "ctrl+end",
-				"pgup", "pgdown", "escape":
-				// Navigation/toggle keys just clear selection
-				e.clearSelection()
-			default:
-				// Typing replaces selection
-				if len(msg.String()) == 1 || msg.Type == tea.KeyRunes {
-					e.deleteSelection()
-					// Fall through to normal insert below
-				} else {
-					e.clearSelection()
+			case "enter", "down", "ctrl+n":
+				if len(e.searchMatches) > 0 {
+					e.searchMatchIdx = (e.searchMatchIdx + 1) % len(e.searchMatches)
+					e.cursorRow = e.searchMatches[e.searchMatchIdx][0]
+					e.cursorCol = e.searchMatches[e.searchMatchIdx][1]
+					e.updateDesiredCol()
+					e.ensureCursorVisible()
 				}
+				return nil
+			case "up", "ctrl+p":
+				if len(e.searchMatches) > 0 {
+					e.searchMatchIdx = (e.searchMatchIdx - 1 + len(e.searchMatches)) % len(e.searchMatches)
+					e.cursorRow = e.searchMatches[e.searchMatchIdx][0]
+					e.cursorCol = e.searchMatches[e.searchMatchIdx][1]
+					e.updateDesiredCol()
+					e.ensureCursorVisible()
+				}
+				return nil
+			case "backspace":
+				if len(e.searchQuery) > 0 {
+					runes := []rune(e.searchQuery)
+					e.searchQuery = string(runes[:len(runes)-1])
+					e.recalculateSearchMatches()
+				}
+				return nil
+			default:
+				if len(msg.Runes) > 0 {
+					for _, r := range msg.Runes {
+						if r != '\n' && r != '\r' {
+							e.searchQuery += string(r)
+						}
+					}
+					e.recalculateSearchMatches()
+					return nil
+				}
+			}
+		}
+
+		if !e.showHelp && msg.Paste && len(msg.Runes) > 0 {
+			e.replaceSelection(string(msg.Runes))
+			return nil
+		}
+		if e.hasSelection {
+			switch {
+			case msg.Type == tea.KeyDelete || msg.Type == tea.KeyBackspace:
+				e.replaceSelection("")
+				return nil
+			case msg.Type == tea.KeyEnter:
+				e.replaceSelection("\n")
+				return nil
+			case msg.Type == tea.KeySpace:
+				e.replaceSelection(" ")
+				return nil
+			case msg.Type == tea.KeyRunes:
+				e.replaceSelection(string(msg.Runes))
+				return nil
+			default:
+				e.clearSelection()
 			}
 		}
 
@@ -1032,6 +1027,19 @@ func (e *Editor) Update(msg tea.Msg) tea.Cmd {
 		}
 
 		switch msg.String() {
+		case "ctrl+f":
+			e.searching = true
+			e.ensureCursorVisible()
+			e.searchQuery = ""
+			e.searchMatches = nil
+			e.searchMatchIdx = 0
+			return nil
+		case "ctrl+z":
+			e.Undo()
+			return nil
+		case "ctrl+r":
+			e.Redo()
+			return nil
 		case "enter":
 			e.insertNewline()
 		case "backspace":
@@ -1088,7 +1096,6 @@ func (e *Editor) Update(msg tea.Msg) tea.Cmd {
 
 // View renders the editor
 func (e *Editor) View() string {
-	// Show help overlay if requested
 	if e.showHelp {
 		return e.renderHelp()
 	}
@@ -1103,93 +1110,43 @@ func (e *Editor) View() string {
 	var sb strings.Builder
 	reverseStyle := lipgloss.NewStyle().Reverse(true)
 	selStyle := lipgloss.NewStyle().Background(lipgloss.Color("69")).Foreground(lipgloss.Color("255"))
+	searchMatchStyle := lipgloss.NewStyle().Background(lipgloss.Color("220")).Foreground(lipgloss.Color("0"))
+	curSearchMatchStyle := lipgloss.NewStyle().Background(lipgloss.Color("208")).Foreground(lipgloss.Color("0")).Bold(true)
 
-	// Get selection range in row/col coordinates
 	selStartRow, selStartCol, selEndRow, selEndCol := e.selectionRange()
 
-	// Convert visual viewport position to starting logical line
 	startLogical, startVisualOffset := e.visualRowToLogical(e.viewportRow)
 	visualLinesRendered := 0
 
-	// Track character offset incrementally for logical lines before viewport
-	lineOffset := 0
-	for i := 0; i < startLogical; i++ {
-		lineOffset += len(e.lines[i]) + 1
-	}
+	availHeight := e.textHeight()
 
-	// Render individual visual lines for consistent output height.
-	for row := startLogical; row < len(e.lines) && visualLinesRendered < e.height; row++ {
+	for row := startLogical; row < len(e.lines) && visualLinesRendered < availHeight; row++ {
 		line := e.lines[row]
-		lineVisualLines := e.countVisualLines(line, e.width)
-
-		firstVisual := 0
-		if row == startLogical {
-			firstVisual = startVisualOffset
-		}
-
-		for v := firstVisual; v < lineVisualLines && visualLinesRendered < e.height; v++ {
-			startCol := v * e.width
-			endCol := startCol + e.width
-			if endCol > len(line) {
-				endCol = len(line)
+		for startCol, endCol := range wrappedRows(line, e.width) {
+			if row == startLogical && startVisualOffset > 0 {
+				startVisualOffset--
+				continue
 			}
-
+			if visualLinesRendered >= availHeight {
+				break
+			}
 			if visualLinesRendered > 0 {
 				sb.WriteRune('\n')
 			}
 
 			segment := line[startCol:endCol]
 
-			// Determine selection bounds within this segment
-			segSelStart := -1
-			segSelEnd := -1
-			if selStartRow >= 0 {
-				// Check if this row overlaps with selection
-				if row > selStartRow && row < selEndRow {
-					// Entire line is selected
-					segSelStart = 0
-					segSelEnd = len(segment)
-				} else if row == selStartRow && row == selEndRow {
-					// Selection starts and ends on this row
-					ss := selStartCol - startCol
-					se := selEndCol - startCol
-					if ss < 0 {
-						ss = 0
-					}
-					if se > len(segment) {
-						se = len(segment)
-					}
-					if ss < se {
-						segSelStart = ss
-						segSelEnd = se
-					}
-				} else if row == selStartRow {
-					// Selection starts on this row
-					ss := selStartCol - startCol
-					if ss < 0 {
-						ss = 0
-					}
-					if ss < len(segment) {
-						segSelStart = ss
-						segSelEnd = len(segment)
-					}
-				} else if row == selEndRow {
-					// Selection ends on this row
-					se := selEndCol - startCol
-					if se < 0 {
-						se = 0
-					}
-					if se > len(segment) {
-						se = len(segment)
-					}
-					if se > 0 {
-						segSelStart = 0
-						segSelEnd = se
-					}
+			segSelStart, segSelEnd := -1, -1
+			if row >= selStartRow && row <= selEndRow {
+				segSelStart, segSelEnd = 0, len(segment)
+				if row == selStartRow {
+					segSelStart = max(0, selStartCol-startCol)
+				}
+				if row == selEndRow {
+					segSelEnd = min(len(segment), selEndCol-startCol)
 				}
 			}
 
-			// Cursor position within this segment
 			cursorPos := -1
 			if e.focused && row == e.cursorRow {
 				localCol := e.cursorCol - startCol
@@ -1198,83 +1155,139 @@ func (e *Editor) View() string {
 				}
 			}
 
-			// Render the segment with selection highlighting and cursor
-			e.renderSegment(&sb, segment, cursorPos, segSelStart, segSelEnd, reverseStyle, selStyle)
-
-			// Handle cursor at end of logical line (on last visual line)
-			if e.focused && row == e.cursorRow && e.cursorCol == len(line) &&
-				v == lineVisualLines-1 && e.cursorCol-startCol == len(segment) {
-				sb.WriteString(reverseStyle.Render(" "))
+			var localMatches []localMatchInfo
+			if e.searching && len(e.searchMatches) > 0 {
+				for idx, m := range e.searchMatches {
+					if m[0] == row {
+						mStart := m[1] - startCol
+						mEnd := m[1] + m[2] - startCol
+						if mEnd > 0 && mStart < len(segment) {
+							if mStart < 0 {
+								mStart = 0
+							}
+							if mEnd > len(segment) {
+								mEnd = len(segment)
+							}
+							localMatches = append(localMatches, localMatchInfo{
+								start:     mStart,
+								end:       mEnd,
+								isCurrent: idx == e.searchMatchIdx,
+							})
+						}
+					}
+				}
 			}
 
-			// Handle end-of-line selection marker (newline is "selected")
-			if segSelStart >= 0 && row >= selStartRow && row < selEndRow &&
-				v == lineVisualLines-1 && !(e.focused && row == e.cursorRow && e.cursorCol == len(line)) {
-				sb.WriteString(selStyle.Render(" "))
+			atEnd := e.focused && row == e.cursorRow && e.cursorCol == len(line)
+			full := false
+			if endCol == len(line) && (atEnd || (row >= selStartRow && row < selEndRow)) {
+				cells := 0
+				for _, r := range segment {
+					cells += runeWidth(r)
+				}
+				full = cells >= e.width
+				if atEnd && full {
+					cursorPos = len(segment) - 1
+				}
 			}
-
+			e.renderSegmentWithSearch(&sb, segment, cursorPos, segSelStart, segSelEnd, localMatches, reverseStyle, selStyle, searchMatchStyle, curSearchMatchStyle)
+			if endCol == len(line) && !full {
+				if atEnd {
+					sb.WriteString(reverseStyle.Render(" "))
+				} else if row >= selStartRow && row < selEndRow {
+					sb.WriteString(selStyle.Render(" "))
+				}
+			}
 			visualLinesRendered++
 		}
-
-		// Handle cursor at end of line when line length is exact multiple of width
-		if e.focused && row == e.cursorRow && e.cursorCol == len(line) &&
-			len(line) > 0 && e.width > 0 && len(line)%e.width == 0 &&
-			visualLinesRendered < e.height {
-			if visualLinesRendered > 0 {
-				sb.WriteRune('\n')
-			}
-			sb.WriteString(reverseStyle.Render(" "))
-			visualLinesRendered++
-		}
-
-		lineOffset += len(line) + 1
 	}
 
-	// Show placeholder if empty and not focused
 	if len(e.lines) == 1 && len(e.lines[0]) == 0 && !e.focused && e.placeholder != "" {
 		return lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render(e.placeholder)
+	}
+
+	// Render in-note search bar at bottom of editor if searching
+	if e.searching && e.height > 1 {
+		sb.WriteString(strings.Repeat("\n", availHeight-visualLinesRendered+1))
+		searchBarStyle := lipgloss.NewStyle().
+			Background(lipgloss.Color("236")).
+			Foreground(lipgloss.Color("252")).
+			Padding(0, 1)
+
+		matchCountStr := "No matches"
+		if len(e.searchMatches) > 0 {
+			matchCountStr = fmt.Sprintf("[%d of %d matches]", e.searchMatchIdx+1, len(e.searchMatches))
+		}
+		searchText := fmt.Sprintf("Search: %s█ %s (Enter/↓: next | ↑: prev | Esc: close)", e.searchQuery, matchCountStr)
+		w := e.width
+		if w <= 0 {
+			w = 80
+		}
+		sb.WriteString(renderBar(searchBarStyle, searchText, w))
 	}
 
 	return sb.String()
 }
 
-// renderSegment renders a segment with batched styling for cursor and selection.
-func (e *Editor) renderSegment(sb *strings.Builder, segment []rune, cursorPos, selStart, selEnd int, reverseStyle, selStyle lipgloss.Style) {
+type localMatchInfo struct {
+	start     int
+	end       int
+	isCurrent bool
+}
+
+func (e *Editor) renderSegmentWithSearch(sb *strings.Builder, segment []rune, cursorPos, selStart, selEnd int, matches []localMatchInfo, reverseStyle, selStyle, matchStyle, curMatchStyle lipgloss.Style) {
 	if len(segment) == 0 {
 		return
 	}
 
-	// No selection and no cursor: fast path
-	if selStart < 0 && cursorPos < 0 {
-		sb.WriteString(string(segment))
-		return
-	}
-
-	// Render in styled runs
-	i := 0
-	for i < len(segment) {
-		isCur := i == cursorPos
-		isSel := selStart >= 0 && i >= selStart && i < selEnd
-
-		if isCur {
-			// Cursor is always a single character
+	for i := 0; i < len(segment); {
+		if i == cursorPos {
 			sb.WriteString(reverseStyle.Render(string(segment[i : i+1])))
 			i++
 			continue
 		}
 
-		// Find end of current run (same style, not cursor)
+		isSel := selStart >= 0 && i >= selStart && i < selEnd
+		isCurMatch := false
+		isAnyMatch := false
+		for _, m := range matches {
+			if i >= m.start && i < m.end {
+				if m.isCurrent {
+					isCurMatch = true
+				} else {
+					isAnyMatch = true
+				}
+				break
+			}
+		}
+
 		runEnd := i + 1
 		for runEnd < len(segment) && runEnd != cursorPos {
 			nextSel := selStart >= 0 && runEnd >= selStart && runEnd < selEnd
-			if nextSel != isSel {
+			nextCurMatch := false
+			nextAnyMatch := false
+			for _, m := range matches {
+				if runEnd >= m.start && runEnd < m.end {
+					if m.isCurrent {
+						nextCurMatch = true
+					} else {
+						nextAnyMatch = true
+					}
+					break
+				}
+			}
+			if nextSel != isSel || nextCurMatch != isCurMatch || nextAnyMatch != isAnyMatch {
 				break
 			}
 			runEnd++
 		}
 
-		text := string(segment[i:runEnd])
-		if isSel {
+		text := strings.ReplaceAll(string(segment[i:runEnd]), "\t", "    ")
+		if isCurMatch {
+			sb.WriteString(curMatchStyle.Render(text))
+		} else if isAnyMatch {
+			sb.WriteString(matchStyle.Render(text))
+		} else if isSel {
 			sb.WriteString(selStyle.Render(text))
 		} else {
 			sb.WriteString(text)
@@ -1304,23 +1317,28 @@ func (e *Editor) renderHelp() string {
 ║    Enter             New line                               ║
 ║    Backspace         Delete character backward              ║
 ║    Delete            Delete character forward               ║
+║    Ctrl+Z            Undo last change                       ║
+║    Ctrl+R            Redo last undone change                ║
 ║    Ctrl+U            Delete to line start                   ║
 ║    Ctrl+K            Delete to line end                     ║
 ║    Ctrl+W            Delete word backward                   ║
 ║    Alt+Backspace     Delete word backward                   ║
 ║    Ctrl+Y            Yank (paste) killed text               ║
 ║                                                              ║
+║  SEARCH & EXTERNAL                                           ║
+║    Ctrl+P            Quick switcher                         ║
+║    Ctrl+F            Find / Search in current note          ║
+║    Ctrl+O / Alt+E    Open in external editor                ║
+║    #                 Tag picker (type at start/space)       ║
+║    Ctrl+H            Toggle this help                       ║
+║    Ctrl+Q            Discard changes & exit note            ║
+║    Esc               Save and close note                    ║
+║                                                              ║
 ║  MOUSE                                                       ║
 ║    Click             Place cursor                           ║
-║    Drag              Select text                            ║
+║    Drag              Select text, hold at edge to scroll    ║
 ║    Wheel+Drag        Scroll and extend selection            ║
-║    Middle click      Paste last selection                   ║
-║                                                              ║
-║  OTHER                                                       ║
-║    Ctrl+H            Toggle this help                       ║
-║    #                 Tag picker                             ║
-║    Esc               Save and close note                    ║
-║    Ctrl+E            Open in external editor                ║
+║    Middle click      Paste PRIMARY                          ║
 ║                                                              ║
 ║  Press any key to close this help                           ║
 ╚══════════════════════════════════════════════════════════════╝
