@@ -11,5 +11,6 @@ notes
 *.out
 
 # Local agent instructions and sample data
+CLAUDE.md
 AGENTS.md
 demo_notes/
